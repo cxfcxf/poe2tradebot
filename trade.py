@@ -103,8 +103,7 @@ print(f"{Fore.CYAN}Loading template images...{Style.RESET_ALL}")
 templates = {
     'edit': cv2.imread('edit.png'),
     'loading': cv2.imread('loading.png'),
-    'merchant': cv2.imread('merchant.png'),
-    'locate_belt': cv2.imread('locate_belt.png'),
+    'locate_belt': cv2.imread('locate_belt.png'),  # Optimized 80% crop (1.3x faster)
     'leave_hideout': cv2.imread('leave_hideout.png'),
     'mana_deco': cv2.imread('mana_deco.png')
 }
@@ -141,54 +140,62 @@ print(f"{Fore.YELLOW}Press Ctrl+C to stop (browser will stay open){Style.RESET_A
 seen_items = set()
 RUNNING = True
 
-def find_and_move_to_merchant():
-    """Find merchant.png and move mouse to it"""
+# Merchant pixel coordinates (relative to POE2 window top-left quarter)
+MERCHANT_PIXELS = [
+    {'x': 490, 'y': 233, 'color': (95, 81, 51)},  # top-left (RGB)
+    {'x': 528, 'y': 239, 'color': (254, 236, 163)},  # center (RGB)
+    {'x': 565, 'y': 245, 'color': (230, 197, 126)},  # bottom-right (RGB)
+]
+
+# Merchant inventory area offset from merchant pixel at (490, 233)
+MERCHANT_INVENTORY_OFFSET = {
+    'x': -440,
+    'y': -31,
+    'width': 915,
+    'height': 978
+}
+
+def check_merchant_open():
+    """Check if merchant window is open using pixel matching"""
     try:
         # Try to find POE2 window
         poe_windows = gw.getWindowsWithTitle('Path of Exile 2')
 
-        if poe_windows:
-            # Get the first POE window
-            poe_window = poe_windows[0]
-
-            # Get window position and size
-            window_x, window_y = poe_window.left, poe_window.top
-            width, height = poe_window.width, poe_window.height
-
-            # Search in TOP LEFT QUARTER of window (merchant name is at top left)
-            search_width = width // 2
-            search_height = height // 2
-            search_x = window_x
-            search_y = window_y
-
-            screenshot = pyautogui.screenshot(region=(search_x, search_y, search_width, search_height))
-        else:
-            print(f"{Fore.YELLOW}⚠ POE2 window not found, searching full screen{Style.RESET_ALL}")
-            screenshot = pyautogui.screenshot()
-            window_x, window_y = 0, 0
-
-        screenshot_np = np.array(screenshot)
-        screenshot_cv = cv2.cvtColor(screenshot_np, cv2.COLOR_RGB2BGR)
-
-        # Load merchant template
-        template = templates.get('merchant')
-        if template is None:
-            print(f"{Fore.YELLOW}⚠ merchant.png not found{Style.RESET_ALL}")
+        if not poe_windows:
+            print(f"{Fore.YELLOW}⚠ POE2 window not found{Style.RESET_ALL}")
             return False
 
-        # Template matching
-        result = cv2.matchTemplate(screenshot_cv, template, cv2.TM_CCOEFF_NORMED)
-        _, max_val, _, _ = cv2.minMaxLoc(result)
+        # Get the first POE window
+        poe_window = poe_windows[0]
 
-        # Threshold for match (0.8 = 80% confidence)
-        threshold = 0.8
-        if max_val >= threshold:
+        # Get window position and size
+        window_x, window_y = poe_window.left, poe_window.top
+        width, height = poe_window.width, poe_window.height
+
+        # Screenshot top-left quarter only (where merchant appears)
+        search_width = width // 2
+        search_height = height // 2
+        screenshot = pyautogui.screenshot(region=(window_x, window_y, search_width, search_height))
+
+        # Check if all 3 pixels match (with tolerance for slight variations)
+        tolerance = 10
+        matches = 0
+        for pixel in MERCHANT_PIXELS:
+            px_color = screenshot.getpixel((pixel['x'], pixel['y']))
+            expected = pixel['color']
+
+            # Check if color matches within tolerance
+            if all(abs(px_color[i] - expected[i]) <= tolerance for i in range(3)):
+                matches += 1
+
+        # All 3 pixels must match
+        if matches == 3:
             timestamp = datetime.now().strftime("%H:%M:%S")
-            print(f"{Fore.GREEN}[{timestamp}] ✓ Found merchant (confidence: {max_val:.2%})!{Style.RESET_ALL}")
+            print(f"{Fore.GREEN}[{timestamp}] ✓ Found merchant (3/3 pixels matched)!{Style.RESET_ALL}")
             return True
         else:
             timestamp = datetime.now().strftime("%H:%M:%S")
-            print(f"{Fore.YELLOW}[{timestamp}] ⚠ Merchant not found (confidence: {max_val:.2%}){Style.RESET_ALL}")
+            print(f"{Fore.YELLOW}[{timestamp}] ⚠ Merchant not found ({matches}/3 pixels matched){Style.RESET_ALL}")
             return False
 
     except Exception as e:
@@ -203,18 +210,21 @@ def scan_and_click_belts():
         if poe_windows:
             poe_window = poe_windows[0]
             window_x, window_y = poe_window.left, poe_window.top
-            width, height = poe_window.width, poe_window.height
 
-            # Only scan LEFT HALF of window (merchant inventory, not player inventory)
-            left_half_width = width // 2
-            screenshot = pyautogui.screenshot(region=(window_x, window_y, left_half_width, height))
+            # Scan ONLY merchant inventory area (1.60x faster than left half)
+            # Calculate coordinates relative to merchant pixel
+            merchant_x = window_x + MERCHANT_PIXELS[0]['x'] + MERCHANT_INVENTORY_OFFSET['x']
+            merchant_y = window_y + MERCHANT_PIXELS[0]['y'] + MERCHANT_INVENTORY_OFFSET['y']
+            merchant_w = MERCHANT_INVENTORY_OFFSET['width']
+            merchant_h = MERCHANT_INVENTORY_OFFSET['height']
+
+            screenshot = pyautogui.screenshot(region=(merchant_x, merchant_y, merchant_w, merchant_h))
             timestamp = datetime.now().strftime("%H:%M:%S")
-            print(f"{Fore.CYAN}[{timestamp}] Scanning left half of window ({left_half_width}x{height}){Style.RESET_ALL}")
+            print(f"{Fore.CYAN}[{timestamp}] Scanning merchant inventory ({merchant_w}x{merchant_h}){Style.RESET_ALL}")
         else:
             screenshot = pyautogui.screenshot()
             window_x, window_y = 0, 0
-            width, height = screenshot.width, screenshot.height
-            left_half_width = screenshot.width
+            merchant_x, merchant_y = 0, 0
 
         screenshot_np = np.array(screenshot)
         screenshot_cv = cv2.cvtColor(screenshot_np, cv2.COLOR_RGB2BGR)
@@ -266,11 +276,11 @@ def scan_and_click_belts():
         clicked_count = 0
 
         for idx, belt_loc in enumerate(unique_matches, 1):
-            # Calculate center
+            # Calculate center (add merchant area offset)
             center_x = belt_loc[0] + template_w // 2
             center_y = belt_loc[1] + template_h // 2
-            screen_x = window_x + center_x
-            screen_y = window_y + center_y
+            screen_x = merchant_x + center_x
+            screen_y = merchant_y + center_y
 
             # Clear clipboard to detect stale data
             pyperclip.copy('')
@@ -285,7 +295,6 @@ def scan_and_click_belts():
 
             # Copy item data to clipboard
             pyautogui.hotkey('ctrl', 'c')
-            time.sleep(0.1)
 
             # Read clipboard and verify it changed
             clipboard_text = pyperclip.paste()
@@ -319,11 +328,11 @@ def scan_and_click_belts():
                 print(f"{Fore.GREEN}[{timestamp}] ✓ BUY - Heavy Belt {price_quantity}X Exalted (white) - Ctrl+Click x2{Style.RESET_ALL}")
                 pyautogui.keyDown('ctrl')
                 pyautogui.click()
-                time.sleep(random.uniform(0.05, 0.15))  # Random delay between clicks
+                time.sleep(random.uniform(0.02, 0.10))  # Random delay between clicks
                 pyautogui.click()
                 pyautogui.keyUp('ctrl')
                 clicked_count += 1
-                time.sleep(0.1)
+                # time.sleep(0.1)
             else:
                 skip_reason = []
                 if rarity != 'white':
@@ -810,8 +819,8 @@ def trade_processor_thread():
             timestamp = datetime.now().strftime("%H:%M:%S")
             print(f"{Fore.CYAN}[{timestamp}] [Trade] Processing at seller hideout{Style.RESET_ALL}")
 
-            # Find and scan merchant
-            merchant_found = find_and_move_to_merchant()
+            # Check if merchant window is open
+            merchant_found = check_merchant_open()
 
             if merchant_found:
                 # No delay needed - merchant window already open
