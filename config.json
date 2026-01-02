@@ -1,9 +1,9 @@
 {
   "trade_base_url": "https://www.pathofexile.com/trade2/search/poe2/Fate%20of%20the%20Vaal",
-  "search_id": "EBJ76eO4f5",
+  "search_id": "",
   "check_interval_seconds": 0.1,
   "max_items_to_process": 1,
-  "max_exalted_price": 40,
+  "max_exalted_price": 30,
   "auto_whisper": false,
   "auto_travel": false,
   "max_price": null,
