@@ -64,13 +64,18 @@ BELT_SLOT_CONFIG = {
     'grid_origin': (52, 124),  # Origin relative to merchant inventory area
 }
 
-# Global state management
-class BotState:
-    def __init__(self):
+# Main Bot class - manages state, config, and all monitoring threads
+class Bot:
+    def __init__(self, config, driver, templates):
         self.lock = threading.Lock()
         self.location = "unknown"  # unknown, own_hideout, loading, seller_hideout
         self.merchant_finished = False  # True when trade thread finishes processing merchant
         self.stop_threads = False
+
+        # Resources
+        self.config = config
+        self.driver = driver
+        self.templates = templates
 
     def set_location(self, loc):
         with self.lock:
@@ -90,6 +95,398 @@ class BotState:
         with self.lock:
             return self.merchant_finished
 
+    def start(self):
+        """Start all monitoring threads and run until interrupted"""
+        print(f"{Fore.CYAN}Starting all threads...{Style.RESET_ALL}")
+
+        own_hideout_thread = threading.Thread(target=self.own_hideout_monitor_thread, daemon=True)
+        own_hideout_thread.start()
+
+        loading_detection = threading.Thread(target=self.loading_screen_thread, daemon=True)
+        loading_detection.start()
+
+        seller_location_thread = threading.Thread(target=self.seller_hideout_thread, daemon=True)
+        seller_location_thread.start()
+
+        browser_thread = threading.Thread(target=self.browser_monitor_thread, daemon=True)
+        browser_thread.start()
+
+        trade_thread = threading.Thread(target=self.trade_processor_thread, daemon=True)
+        trade_thread.start()
+
+        print(f"{Fore.GREEN}✓ All 5 threads started{Style.RESET_ALL}\n")
+
+        try:
+            # Main loop - keep program running
+            while True:
+                time.sleep(1)
+
+        except KeyboardInterrupt:
+            self.stop()
+
+    def stop(self):
+        """Stop all monitoring threads"""
+        print(f"\n{Fore.YELLOW}Stopping all threads...{Style.RESET_ALL}")
+        self.stop_threads = True
+        time.sleep(2)  # Let threads finish
+        print(f"{Fore.GREEN}✓ All threads stopped (browser left open){Style.RESET_ALL}")
+
+    # Thread methods
+    def own_hideout_monitor_thread(self):
+        """Monitors if at own hideout every 0.1s"""
+        print(f"{Fore.CYAN}[Thread] Own hideout monitor started{Style.RESET_ALL}")
+
+        while not self.stop_threads:
+            try:
+                # Check edit button pixels
+                poe_windows = gw.getWindowsWithTitle('Path of Exile 2')
+                if poe_windows:
+                    poe_window = poe_windows[0]
+                    window_x, window_y = poe_window.left, poe_window.top
+
+                    screenshot = pyautogui.screenshot()
+                    tolerance = 10
+                    matches = 0
+
+                    for pixel in EDIT_PIXELS:
+                        abs_x = window_x + pixel['x']
+                        abs_y = window_y + pixel['y']
+                        px_color = screenshot.getpixel((abs_x, abs_y))
+                        expected = pixel['color']
+
+                        if all(abs(px_color[i] - expected[i]) <= tolerance for i in range(3)):
+                            matches += 1
+
+                    # All 3 pixels must match
+                    if matches == 3:
+                        if self.get_location() != "own_hideout":
+                            self.set_location("own_hideout")
+                            # Reset merchant_finished when returning home for next trade
+                            self.set_merchant_finished(False)
+            except Exception:
+                pass  # Ignore errors
+
+            time.sleep(0.1)
+
+    def loading_screen_thread(self):
+        """Detects loading screen and sets loading status every 0.1s"""
+        print(f"{Fore.CYAN}[Thread] Loading screen monitor started{Style.RESET_ALL}")
+
+        while not self.stop_threads:
+            try:
+                location = self.get_location()
+
+                # Check for loading screen when transitioning between locations
+                if location in ["own_hideout", "seller_hideout", "loading"]:
+                    poe_windows = gw.getWindowsWithTitle('Path of Exile 2')
+                    if poe_windows:
+                        poe_window = poe_windows[0]
+                        window_x, window_y = poe_window.left, poe_window.top
+
+                        screenshot = pyautogui.screenshot()
+                        tolerance = 5  # Stricter tolerance for loading screen
+                        loading_matches = 0
+
+                        # Check loading screen pixels
+                        for pixel in LOADING_PIXELS:
+                            abs_x = window_x + pixel['x']
+                            abs_y = window_y + pixel['y']
+                            px_color = screenshot.getpixel((abs_x, abs_y))
+                            expected = pixel['color']
+
+                            if all(abs(px_color[i] - expected[i]) <= tolerance for i in range(3)):
+                                loading_matches += 1
+
+                        loading_visible = loading_matches == 3
+
+                        if loading_visible and location in ["own_hideout", "seller_hideout"]:
+                            # Loading screen appeared after leaving hideout
+                            print(f"{Fore.GREEN}✓ Loading screen detected (pixels: {loading_matches}/3){Style.RESET_ALL}")
+                            self.set_location("loading")
+
+                        elif not loading_visible and location == "loading":
+                            # Loading complete - other threads will determine final location
+                            print(f"{Fore.GREEN}✓ Loading complete{Style.RESET_ALL}")
+
+            except Exception:
+                pass  # Ignore errors
+
+            time.sleep(0.1)
+
+        print(f"{Fore.CYAN}[Thread] Loading screen monitor stopped{Style.RESET_ALL}")
+
+    def seller_hideout_thread(self):
+        """Monitors seller hideout arrival and handles leaving every 0.1s"""
+        print(f"{Fore.CYAN}[Thread] Seller hideout monitor started{Style.RESET_ALL}")
+
+        while not self.stop_threads:
+            try:
+                location = self.get_location()
+
+                # Detect arrival at seller hideout (after loading completes)
+                if location == "loading":
+                    poe_windows = gw.getWindowsWithTitle('Path of Exile 2')
+                    if poe_windows:
+                        poe_window = poe_windows[0]
+                        window_x, window_y = poe_window.left, poe_window.top
+
+                        screenshot = pyautogui.screenshot()
+                        tolerance = 10
+                        edit_matches = 0
+                        loading_matches = 0
+
+                        # Check edit button pixels
+                        for pixel in EDIT_PIXELS:
+                            abs_x = window_x + pixel['x']
+                            abs_y = window_y + pixel['y']
+                            px_color = screenshot.getpixel((abs_x, abs_y))
+                            expected = pixel['color']
+
+                            if all(abs(px_color[i] - expected[i]) <= tolerance for i in range(3)):
+                                edit_matches += 1
+
+                        # Check loading screen pixels (to ensure we're not still loading)
+                        for pixel in LOADING_PIXELS:
+                            abs_x = window_x + pixel['x']
+                            abs_y = window_y + pixel['y']
+                            px_color = screenshot.getpixel((abs_x, abs_y))
+                            expected = pixel['color']
+
+                            if all(abs(px_color[i] - expected[i]) <= 5 for i in range(3)):  # Stricter tolerance
+                                loading_matches += 1
+
+                        # Debug: Print current values
+                        timestamp = datetime.now().strftime("%H:%M:%S")
+                        print(f"{Fore.CYAN}[{timestamp}] [Debug] Checking arrival: edit_pixels={edit_matches}/3, loading_pixels={loading_matches}/3{Style.RESET_ALL}")
+
+                        # If loading is done (loading pixels gone) AND edit button NOT found, we're at seller hideout
+                        if loading_matches < 3 and edit_matches < 3:
+                            print(f"{Fore.GREEN}✓ Arrived at seller hideout (edit pixels: {edit_matches}/3, loading done){Style.RESET_ALL}")
+                            self.set_location("seller_hideout")
+                            self.set_merchant_finished(False)
+
+                # Handle leaving ONLY when merchant processing is done
+                elif location == "seller_hideout" and self.is_merchant_finished():
+
+                    # Try to find and click leave button
+                    if leave_hideout():
+                        print(f"{Fore.GREEN}✓ Clicked leave hideout{Style.RESET_ALL}")
+                        time.sleep(2)
+
+                        # Check if we left (location should change)
+                        if self.get_location() != "seller_hideout":
+                            print(f"{Fore.GREEN}✓ Successfully left seller hideout{Style.RESET_ALL}")
+                            print(f"{Fore.GREEN}{'='*50}{Style.RESET_ALL}\n")
+                    else:
+                        # Button not found - press ESC and it will retry next loop
+                        print(f"{Fore.YELLOW}⚠ Leave button not found - pressing ESC{Style.RESET_ALL}")
+                        pyautogui.press('esc')
+                        time.sleep(1)
+
+            except Exception:
+                pass  # Ignore errors
+
+            time.sleep(0.1)
+        print(f"{Fore.CYAN}[Thread] Seller location monitor stopped{Style.RESET_ALL}")
+
+    def browser_monitor_thread(self):
+        """Monitors browser for new items and clicks travel when at own hideout"""
+        print(f"{Fore.CYAN}[Thread] Browser monitor started{Style.RESET_ALL}")
+
+        # Get initial listings
+        initial_items = get_current_listings(self.driver)
+        tracked_item_ids = set(initial_items.keys())
+        print(f"{Fore.GREEN}✓ Loaded {len(tracked_item_ids)} initial listings{Style.RESET_ALL}")
+
+        while not self.stop_threads:
+            try:
+                location = self.get_location()
+
+                # Only check for new items when at own hideout
+                if location != "own_hideout":
+                    time.sleep(0.5)
+                    continue
+
+                # Check for rate limit popup
+                try:
+                    error_toasts = self.driver.find_elements(By.CSS_SELECTOR, ".toast.toast-error")
+                    for toast in error_toasts:
+                        toast_text = toast.text.lower()
+                        if 'rate limit' in toast_text or 'too many requests' in toast_text:
+                            # Extract wait time from message (e.g., "wait 3600 seconds" or "wait 10 seconds")
+                            wait_seconds = 10  # Default fallback
+                            wait_match = re.search(r'wait (\d+) second', toast.text.lower())
+                            if wait_match:
+                                wait_seconds = int(wait_match.group(1))
+
+                            timestamp = datetime.now().strftime("%H:%M:%S")
+                            print(f"{Fore.RED}[{timestamp}] ⚠ Rate limit detected: {toast.text}{Style.RESET_ALL}")
+                            print(f"{Fore.YELLOW}[{timestamp}] Pausing for {wait_seconds} seconds...{Style.RESET_ALL}")
+
+                            # If wait time is short (<=10s), deactivate Live Search to avoid further rate limits
+                            if wait_seconds <= 10:
+                                try:
+                                    live_search_button = self.driver.find_element(By.CSS_SELECTOR, "button.livesearch-btn")
+                                    live_search_button.click()
+                                    print(f"{Fore.YELLOW}[{timestamp}] ✓ Deactivated Live Search due to rate limit{Style.RESET_ALL}")
+                                    time.sleep(10)
+                                    print(f"{Fore.YELLOW}[{timestamp}] Refreshing page to reset rate limit...{Style.RESET_ALL}")
+                                    self.driver.refresh()
+                                except:
+                                    pass
+                            else:
+                                try:
+                                    live_search_button = self.driver.find_element(By.CSS_SELECTOR, "button.livesearch-btn")
+                                    button_text = live_search_button.text
+
+                                    if 'Activate' in button_text or 'ACTIVATE' in button_text:
+                                        print(f"{Fore.GREEN}[{timestamp}] ✓ Live Search already deactivated{Style.RESET_ALL}")
+                                    else:
+                                        live_search_button.click()
+                                        print(f"{Fore.YELLOW}[{timestamp}] ✓ Deactivated Live Search due to long rate limit{Style.RESET_ALL}")
+                                except:
+                                    pass
+
+                                time.sleep(wait_seconds)
+                                print(f"{Fore.GREEN}[{timestamp}] ✓ Resuming after {wait_seconds}s rate limit wait{Style.RESET_ALL}")
+                                break
+                except Exception:
+                    pass  # Ignore if toast not found
+
+                # if not actiavte then activate Live Search
+                try:
+                    live_search_button = self.driver.find_element(By.CSS_SELECTOR, "button.livesearch-btn")
+                    button_text = live_search_button.text
+
+                    if 'Activate' in button_text or 'ACTIVATE' in button_text:
+                        live_search_button.click()
+                        timestamp = datetime.now().strftime("%H:%M:%S")
+                        print(f"{Fore.GREEN}[{timestamp}] ✓ Activated Live Search{Style.RESET_ALL}")
+                except Exception:
+                    pass  # Ignore if button not found
+
+                current_items = get_current_listings(self.driver)
+                new_item_ids = set(current_items.keys()) - tracked_item_ids
+
+                if new_item_ids:
+                    max_to_process = self.config.get('max_items_to_process', 1)
+                    new_items_sorted = sorted(
+                        [(item_id, current_items[item_id]) for item_id in new_item_ids],
+                        key=lambda x: x[1]['index']
+                    )
+                    items_to_process = [item_id for item_id, _ in new_items_sorted[:max_to_process]]
+
+                    if len(new_item_ids) > max_to_process:
+                        print(f"{Fore.CYAN}Found {len(new_item_ids)} new items, processing first {max_to_process}{Style.RESET_ALL}")
+
+                    for item_id in items_to_process:
+                        # Double-check still at own hideout
+                        if self.get_location() != "own_hideout":
+                            print(f"{Fore.YELLOW}⚠ Not at own hideout - stopping{Style.RESET_ALL}")
+                            break
+
+                        item_data = current_items[item_id]
+
+                        print(f"\n{Fore.GREEN}{'='*50}{Style.RESET_ALL}")
+                        print(f"{Fore.GREEN}🔔 New Item Found!{Style.RESET_ALL}")
+                        print(f"{Fore.CYAN}Name: {item_data.get('name', 'Unknown')}{Style.RESET_ALL}")
+
+                        try:
+                            # Final check before clicking
+                            if self.get_location() != "own_hideout":
+                                print(f"{Fore.YELLOW}⚠ Location changed - skipping{Style.RESET_ALL}")
+                                continue
+
+                            item_element = item_data['element']
+                            travel_button = item_element.find_element(By.CSS_SELECTOR, "button.direct-btn")
+
+                            travel_button.click()
+                            print(f"{Fore.GREEN}✓ Clicked 'Travel to Hideout' button!{Style.RESET_ALL}")
+
+                            # Wait for return (max 30s)
+                            wait_time = 0
+                            while self.get_location() != "own_hideout" and wait_time < 30:
+                                time.sleep(0.5)
+                                wait_time += 0.5
+
+                            if self.get_location() == "own_hideout":
+                                print(f"{Fore.GREEN}✓ Back at own hideout{Style.RESET_ALL}")
+                            else:
+                                print(f"{Fore.YELLOW}⚠ Timeout waiting for return{Style.RESET_ALL}")
+
+                        except Exception as e:
+                            error_msg = str(e)
+                            if 'not interactable' in error_msg.lower():
+                                print(f"{Fore.YELLOW}⚠ Element not interactable - skipping{Style.RESET_ALL}")
+                            elif 'stale element' in error_msg.lower():
+                                print(f"{Fore.YELLOW}⚠ Stale element - skipping{Style.RESET_ALL}")
+                            else:
+                                print(f"{Fore.RED}✗ Error: {e}{Style.RESET_ALL}")
+
+                    # Mark all new items as seen
+                    tracked_item_ids.update(new_item_ids)
+                else:
+                    timestamp = datetime.now().strftime("%H:%M:%S")
+                    print(f"[{timestamp}] No new items (Tracking: {len(tracked_item_ids)})")
+
+                time.sleep(self.config['check_interval_seconds'])
+
+            except Exception as e:
+                print(f"{Fore.RED}[Error] Browser monitor: {e}{Style.RESET_ALL}")
+                time.sleep(1)
+
+        print(f"{Fore.CYAN}[Thread] Browser monitor stopped{Style.RESET_ALL}")
+
+    def trade_processor_thread(self):
+        """Processes merchant scanning and buying when at seller hideout"""
+        print(f"{Fore.CYAN}[Thread] Trade processor started{Style.RESET_ALL}")
+
+        while not self.stop_threads:
+            try:
+                location = self.get_location()
+
+                # Skip if not at seller hideout
+                if location != "seller_hideout":
+                    time.sleep(0.1)
+                    continue
+
+                # Skip if merchant already processed
+                if self.is_merchant_finished():
+                    time.sleep(0.1)
+                    continue
+
+                # Now we're at seller hideout and merchant not finished - process
+                start_time = time.time()
+                timestamp = datetime.now().strftime("%H:%M:%S")
+                print(f"{Fore.CYAN}[{timestamp}] [Trade] Processing at seller hideout{Style.RESET_ALL}")
+
+                # Wait for UI to load before checking merchant
+                time.sleep(0.3)
+
+                # Check if merchant window is open
+                merchant_found = check_merchant_open()
+
+                if merchant_found:
+                    # No delay needed - merchant window already open
+                    scan_and_click_belts(self.templates, self.config)
+                    elapsed = time.time() - start_time
+                    timestamp = datetime.now().strftime("%H:%M:%S")
+                    print(f"{Fore.GREEN}[{timestamp}] ✓ Merchant processing complete (took {elapsed:.2f}s){Style.RESET_ALL}")
+                else:
+                    print(f"{Fore.YELLOW}⚠ Merchant not found{Style.RESET_ALL}")
+
+                # Signal that merchant processing is done (whether found or not)
+                self.set_merchant_finished(True)
+                print(f"{Fore.CYAN}[Trade] Merchant finished - seller thread will handle leaving{Style.RESET_ALL}")
+
+            except Exception as e:
+                print(f"{Fore.RED}[Error] Trade processor: {e}{Style.RESET_ALL}")
+                self.set_merchant_finished(True)
+                time.sleep(0.1)
+
+        print(f"{Fore.CYAN}[Thread] Trade processor stopped{Style.RESET_ALL}")
+
+
 def parse_item_from_clipboard(clipboard_text):
     """
     Parse POE2 item data from clipboard
@@ -101,7 +498,8 @@ def parse_item_from_clipboard(clipboard_text):
     result = {
         'rarity': None,
         'price_quantity': None,
-        'price_currency': None
+        'price_currency': None,
+        'corrupted': False
     }
 
     # Parse rarity
@@ -120,6 +518,10 @@ def parse_item_from_clipboard(clipboard_text):
     if price_match:
         result['price_quantity'] = int(price_match.group(1))
         result['price_currency'] = price_match.group(2).upper()
+
+    # Check if corrupted
+    if re.search(r'\bCorrupted\b', clipboard_text, re.IGNORECASE):
+        result['corrupted'] = True
 
     return result
 
@@ -312,13 +714,15 @@ def scan_and_click_belts(templates, config):
             rarity = data['rarity']
             price_quantity = data.get('price_quantity', 999)
             price_currency = data.get('price_currency', 'UNKNOWN')
+            corrupted = data.get('corrupted', False)
 
-            print(f"{Fore.CYAN}[{timestamp}] Belt #{idx}: {rarity}, {price_quantity}X {price_currency}{Style.RESET_ALL}")
+            print(f"{Fore.CYAN}[{timestamp}] Belt #{idx}: {rarity}, {price_quantity}X {price_currency}{', CORRUPTED' if corrupted else ''}{Style.RESET_ALL}")
 
-            # Check if should buy: white color AND price <= max AND EXALTED currency
+            # Check if should buy: white color AND price <= max AND EXALTED currency AND not corrupted
             if (rarity == 'white' and
                 price_quantity <= max_exalted_price and
-                'EXALTED' in price_currency):
+                'EXALTED' in price_currency and
+                not corrupted):
 
                 timestamp = datetime.now().strftime("%H:%M:%S")
                 print(f"{Fore.GREEN}[{timestamp}] ✓ BUY - Heavy Belt {price_quantity}X Exalted (white) - Ctrl+Click x2{Style.RESET_ALL}")
@@ -337,6 +741,8 @@ def scan_and_click_belts(templates, config):
                     skip_reason.append(f"price too high ({price_quantity}X > {max_exalted_price}X)")
                 if 'EXALTED' not in price_currency:
                     skip_reason.append(f"wrong currency ({price_currency})")
+                if corrupted:
+                    skip_reason.append("corrupted")
                 print(f"{Fore.YELLOW}[{timestamp}] Skip - {', '.join(skip_reason)}{Style.RESET_ALL}")
 
         timestamp = datetime.now().strftime("%H:%M:%S")
@@ -442,364 +848,6 @@ def get_current_listings(driver):
 
     return items
 
-# Location monitoring thread - runs frequently
-# Own hideout monitor thread - checks if at own hideout
-def own_hideout_monitor_thread(bot_state):
-    """Monitors if at own hideout every 0.1s"""
-    print(f"{Fore.CYAN}[Thread] Own hideout monitor started{Style.RESET_ALL}")
-
-    while not bot_state.stop_threads:
-        try:
-            # Check edit button pixels
-            poe_windows = gw.getWindowsWithTitle('Path of Exile 2')
-            if poe_windows:
-                poe_window = poe_windows[0]
-                window_x, window_y = poe_window.left, poe_window.top
-
-                screenshot = pyautogui.screenshot()
-                tolerance = 10
-                matches = 0
-
-                for pixel in EDIT_PIXELS:
-                    abs_x = window_x + pixel['x']
-                    abs_y = window_y + pixel['y']
-                    px_color = screenshot.getpixel((abs_x, abs_y))
-                    expected = pixel['color']
-
-                    if all(abs(px_color[i] - expected[i]) <= tolerance for i in range(3)):
-                        matches += 1
-
-                # All 3 pixels must match
-                if matches == 3:
-                    if bot_state.get_location() != "own_hideout":
-                        bot_state.set_location("own_hideout")
-                        # Reset merchant_finished when returning home for next trade
-                        bot_state.set_merchant_finished(False)
-        except Exception:
-            pass  # Ignore errors
-
-        time.sleep(0.1)
-    print(f"{Fore.CYAN}[Thread] Own hideout monitor stopped{Style.RESET_ALL}")
-
-# Loading screen detection thread
-def loading_screen_thread(bot_state):
-    """Detects loading screen and sets loading status every 0.1s"""
-    print(f"{Fore.CYAN}[Thread] Loading screen monitor started{Style.RESET_ALL}")
-
-    while not bot_state.stop_threads:
-        try:
-            location = bot_state.get_location()
-
-            # Check for loading screen when transitioning between locations
-            if location in ["own_hideout", "seller_hideout", "loading"]:
-                poe_windows = gw.getWindowsWithTitle('Path of Exile 2')
-                if poe_windows:
-                    poe_window = poe_windows[0]
-                    window_x, window_y = poe_window.left, poe_window.top
-
-                    screenshot = pyautogui.screenshot()
-                    tolerance = 5  # Stricter tolerance for loading screen
-                    loading_matches = 0
-
-                    # Check loading screen pixels
-                    for pixel in LOADING_PIXELS:
-                        abs_x = window_x + pixel['x']
-                        abs_y = window_y + pixel['y']
-                        px_color = screenshot.getpixel((abs_x, abs_y))
-                        expected = pixel['color']
-
-                        if all(abs(px_color[i] - expected[i]) <= tolerance for i in range(3)):
-                            loading_matches += 1
-
-                    loading_visible = loading_matches == 3
-
-                    if loading_visible and location in ["own_hideout", "seller_hideout"]:
-                        # Loading screen appeared after leaving hideout
-                        print(f"{Fore.GREEN}✓ Loading screen detected (pixels: {loading_matches}/3){Style.RESET_ALL}")
-                        bot_state.set_location("loading")
-
-                    elif not loading_visible and location == "loading":
-                        # Loading complete - other threads will determine final location
-                        print(f"{Fore.GREEN}✓ Loading complete{Style.RESET_ALL}")
-
-        except Exception:
-            pass  # Ignore errors
-
-        time.sleep(0.1)
-
-    print(f"{Fore.CYAN}[Thread] Loading screen monitor stopped{Style.RESET_ALL}")
-
-# Seller hideout monitor thread - handles detection and leaving
-def seller_hideout_thread(bot_state):
-    """Monitors seller hideout arrival and handles leaving every 0.1s"""
-    print(f"{Fore.CYAN}[Thread] Seller hideout monitor started{Style.RESET_ALL}")
-
-    while not bot_state.stop_threads:
-        try:
-            location = bot_state.get_location()
-
-            # Detect arrival at seller hideout (after loading completes)
-            if location == "loading":
-                poe_windows = gw.getWindowsWithTitle('Path of Exile 2')
-                if poe_windows:
-                    poe_window = poe_windows[0]
-                    window_x, window_y = poe_window.left, poe_window.top
-
-                    screenshot = pyautogui.screenshot()
-                    tolerance = 10
-                    edit_matches = 0
-                    loading_matches = 0
-
-                    # Check edit button pixels
-                    for pixel in EDIT_PIXELS:
-                        abs_x = window_x + pixel['x']
-                        abs_y = window_y + pixel['y']
-                        px_color = screenshot.getpixel((abs_x, abs_y))
-                        expected = pixel['color']
-
-                        if all(abs(px_color[i] - expected[i]) <= tolerance for i in range(3)):
-                            edit_matches += 1
-
-                    # Check loading screen pixels (to ensure we're not still loading)
-                    for pixel in LOADING_PIXELS:
-                        abs_x = window_x + pixel['x']
-                        abs_y = window_y + pixel['y']
-                        px_color = screenshot.getpixel((abs_x, abs_y))
-                        expected = pixel['color']
-
-                        if all(abs(px_color[i] - expected[i]) <= 5 for i in range(3)):  # Stricter tolerance
-                            loading_matches += 1
-
-                    # Debug: Print current values
-                    timestamp = datetime.now().strftime("%H:%M:%S")
-                    print(f"{Fore.CYAN}[{timestamp}] [Debug] Checking arrival: edit_pixels={edit_matches}/3, loading_pixels={loading_matches}/3{Style.RESET_ALL}")
-
-                    # If loading is done (loading pixels gone) AND edit button NOT found, we're at seller hideout
-                    if loading_matches < 3 and edit_matches < 3:
-                        print(f"{Fore.GREEN}✓ Arrived at seller hideout (edit pixels: {edit_matches}/3, loading done){Style.RESET_ALL}")
-                        bot_state.set_location("seller_hideout")
-                        bot_state.set_merchant_finished(False)
-
-            # Handle leaving ONLY when merchant processing is done
-            elif location == "seller_hideout" and bot_state.is_merchant_finished():
-
-                # Try to find and click leave button
-                if leave_hideout():
-                    print(f"{Fore.GREEN}✓ Clicked leave hideout{Style.RESET_ALL}")
-                    time.sleep(2)
-
-                    # Check if we left (location should change)
-                    if bot_state.get_location() != "seller_hideout":
-                        print(f"{Fore.GREEN}✓ Successfully left seller hideout{Style.RESET_ALL}")
-                        print(f"{Fore.GREEN}{'='*50}{Style.RESET_ALL}\n")
-                else:
-                    # Button not found - press ESC and it will retry next loop
-                    print(f"{Fore.YELLOW}⚠ Leave button not found - pressing ESC{Style.RESET_ALL}")
-                    pyautogui.press('esc')
-                    time.sleep(1)
-
-        except Exception:
-            pass  # Ignore errors
-
-        time.sleep(0.1)
-    print(f"{Fore.CYAN}[Thread] Seller location monitor stopped{Style.RESET_ALL}")
-
-# Browser monitoring thread - monitors listings and clicks travel
-def browser_monitor_thread(bot_state, driver, config):
-    """Monitors browser for new items and clicks travel when at own hideout"""
-    print(f"{Fore.CYAN}[Thread] Browser monitor started{Style.RESET_ALL}")
-
-    # Get initial listings
-    initial_items = get_current_listings(driver)
-    tracked_item_ids = set(initial_items.keys())
-    print(f"{Fore.GREEN}✓ Loaded {len(tracked_item_ids)} initial listings{Style.RESET_ALL}")
-
-    while not bot_state.stop_threads:
-        try:
-            location = bot_state.get_location()
-
-            # Only check for new items when at own hideout
-            if location != "own_hideout":
-                time.sleep(0.5)
-                continue
-
-            # Check for rate limit popup
-            try:
-                error_toasts = driver.find_elements(By.CSS_SELECTOR, ".toast.toast-error")
-                for toast in error_toasts:
-                    toast_text = toast.text.lower()
-                    if 'rate limit' in toast_text or 'too many requests' in toast_text:
-                        # Extract wait time from message (e.g., "wait 3600 seconds" or "wait 10 seconds")
-                        wait_seconds = 10  # Default fallback
-                        wait_match = re.search(r'wait (\d+) second', toast.text.lower())
-                        if wait_match:
-                            wait_seconds = int(wait_match.group(1))
-
-                        timestamp = datetime.now().strftime("%H:%M:%S")
-                        print(f"{Fore.RED}[{timestamp}] ⚠ Rate limit detected: {toast.text}{Style.RESET_ALL}")
-                        print(f"{Fore.YELLOW}[{timestamp}] Pausing for {wait_seconds} seconds...{Style.RESET_ALL}")
-
-                        # If wait time is short (<=10s), deactivate Live Search to avoid further rate limits
-                        if wait_seconds <= 10:
-                            try:
-                                live_search_button = driver.find_element(By.CSS_SELECTOR, "button.livesearch-btn")
-                                live_search_button.click()
-                                print(f"{Fore.YELLOW}[{timestamp}] ✓ Deactivated Live Search due to rate limit{Style.RESET_ALL}")
-                                time.sleep(10)
-                                print(f"{Fore.YELLOW}[{timestamp}] Refreshing page to reset rate limit...{Style.RESET_ALL}")
-                                driver.refresh()
-                            except:
-                                pass
-                        else:
-                            try:
-                                live_search_button = driver.find_element(By.CSS_SELECTOR, "button.livesearch-btn")
-                                button_text = live_search_button.text
-
-                                if 'Activate' in button_text or 'ACTIVATE' in button_text:
-                                    print(f"{Fore.GREEN}[{timestamp}] ✓ Live Search already deactivated{Style.RESET_ALL}")
-                                else:
-                                    live_search_button.click()
-                                    print(f"{Fore.YELLOW}[{timestamp}] ✓ Deactivated Live Search due to long rate limit{Style.RESET_ALL}")
-                            except:
-                                pass
-
-                            time.sleep(wait_seconds)
-                            print(f"{Fore.GREEN}[{timestamp}] ✓ Resuming after {wait_seconds}s rate limit wait{Style.RESET_ALL}")
-                            break
-            except Exception:
-                pass  # Ignore if toast not found
-
-            # if not actiavte then activate Live Search
-            try:
-                live_search_button = driver.find_element(By.CSS_SELECTOR, "button.livesearch-btn")
-                button_text = live_search_button.text
-
-                if 'Activate' in button_text or 'ACTIVATE' in button_text:
-                    live_search_button.click()
-                    timestamp = datetime.now().strftime("%H:%M:%S")
-                    print(f"{Fore.GREEN}[{timestamp}] ✓ Activated Live Search{Style.RESET_ALL}")
-            except Exception:
-                pass  # Ignore if button not found
-
-            current_items = get_current_listings(driver)
-            new_item_ids = set(current_items.keys()) - tracked_item_ids
-
-            if new_item_ids:
-                max_to_process = config.get('max_items_to_process', 1)
-                new_items_sorted = sorted(
-                    [(item_id, current_items[item_id]) for item_id in new_item_ids],
-                    key=lambda x: x[1]['index']
-                )
-                items_to_process = [item_id for item_id, _ in new_items_sorted[:max_to_process]]
-
-                if len(new_item_ids) > max_to_process:
-                    print(f"{Fore.CYAN}Found {len(new_item_ids)} new items, processing first {max_to_process}{Style.RESET_ALL}")
-
-                for item_id in items_to_process:
-                    # Double-check still at own hideout
-                    if bot_state.get_location() != "own_hideout":
-                        print(f"{Fore.YELLOW}⚠ Not at own hideout - stopping{Style.RESET_ALL}")
-                        break
-
-                    item_data = current_items[item_id]
-
-                    print(f"\n{Fore.GREEN}{'='*50}{Style.RESET_ALL}")
-                    print(f"{Fore.GREEN}🔔 New Item Found!{Style.RESET_ALL}")
-                    print(f"{Fore.CYAN}Name: {item_data.get('name', 'Unknown')}{Style.RESET_ALL}")
-
-                    try:
-                        # Final check before clicking
-                        if bot_state.get_location() != "own_hideout":
-                            print(f"{Fore.YELLOW}⚠ Location changed - skipping{Style.RESET_ALL}")
-                            continue
-
-                        item_element = item_data['element']
-                        travel_button = item_element.find_element(By.CSS_SELECTOR, "button.direct-btn")
-
-                        travel_button.click()
-                        print(f"{Fore.GREEN}✓ Clicked 'Travel to Hideout' button!{Style.RESET_ALL}")
-
-                        # Wait for return (max 30s)
-                        wait_time = 0
-                        while bot_state.get_location() != "own_hideout" and wait_time < 30:
-                            time.sleep(0.5)
-                            wait_time += 0.5
-
-                        if bot_state.get_location() == "own_hideout":
-                            print(f"{Fore.GREEN}✓ Back at own hideout{Style.RESET_ALL}")
-                        else:
-                            print(f"{Fore.YELLOW}⚠ Timeout waiting for return{Style.RESET_ALL}")
-
-                    except Exception as e:
-                        error_msg = str(e)
-                        if 'not interactable' in error_msg.lower():
-                            print(f"{Fore.YELLOW}⚠ Element not interactable - skipping{Style.RESET_ALL}")
-                        elif 'stale element' in error_msg.lower():
-                            print(f"{Fore.YELLOW}⚠ Stale element - skipping{Style.RESET_ALL}")
-                        else:
-                            print(f"{Fore.RED}✗ Error: {e}{Style.RESET_ALL}")
-
-                # Mark all new items as seen
-                tracked_item_ids.update(new_item_ids)
-            else:
-                timestamp = datetime.now().strftime("%H:%M:%S")
-                print(f"[{timestamp}] No new items (Tracking: {len(tracked_item_ids)})")
-
-            time.sleep(config['check_interval_seconds'])
-
-        except Exception as e:
-            print(f"{Fore.RED}[Error] Browser monitor: {e}{Style.RESET_ALL}")
-            time.sleep(1)
-
-    print(f"{Fore.CYAN}[Thread] Browser monitor stopped{Style.RESET_ALL}")
-
-# Trade processing thread - handles merchant scanning at seller hideout
-def trade_processor_thread(bot_state, templates, config):
-    """Processes merchant scanning and buying when at seller hideout"""
-    print(f"{Fore.CYAN}[Thread] Trade processor started{Style.RESET_ALL}")
-
-    while not bot_state.stop_threads:
-        try:
-            location = bot_state.get_location()
-
-            # Skip if not at seller hideout
-            if location != "seller_hideout":
-                time.sleep(0.1)
-                continue
-
-            # Skip if merchant already processed
-            if bot_state.is_merchant_finished():
-                time.sleep(0.1)
-                continue
-
-            # Now we're at seller hideout and merchant not finished - process
-            start_time = time.time()
-            timestamp = datetime.now().strftime("%H:%M:%S")
-            print(f"{Fore.CYAN}[{timestamp}] [Trade] Processing at seller hideout{Style.RESET_ALL}")
-
-            # Check if merchant window is open
-            merchant_found = check_merchant_open()
-
-            if merchant_found:
-                # No delay needed - merchant window already open
-                scan_and_click_belts(templates, config)
-                elapsed = time.time() - start_time
-                timestamp = datetime.now().strftime("%H:%M:%S")
-                print(f"{Fore.GREEN}[{timestamp}] ✓ Merchant processing complete (took {elapsed:.2f}s){Style.RESET_ALL}")
-            else:
-                print(f"{Fore.YELLOW}⚠ Merchant not found{Style.RESET_ALL}")
-
-            # Signal that merchant processing is done (whether found or not)
-            bot_state.set_merchant_finished(True)
-            print(f"{Fore.CYAN}[Trade] Merchant finished - seller thread will handle leaving{Style.RESET_ALL}")
-
-        except Exception as e:
-            print(f"{Fore.RED}[Error] Trade processor: {e}{Style.RESET_ALL}")
-            bot_state.set_merchant_finished(True)
-            time.sleep(0.1)
-
-    print(f"{Fore.CYAN}[Thread] Trade processor stopped{Style.RESET_ALL}")
-
 
 def main():
     print(f"""
@@ -807,9 +855,6 @@ def main():
 ║     POE2 Trade Monitor (MT)           ║
 ╚═══════════════════════════════════════╝{Style.RESET_ALL}
 """)
-
-    # Initialize global state
-    bot_state = BotState()
 
     # Load config
     with open('config.json', 'r', encoding='utf-8') as f:
@@ -849,32 +894,9 @@ def main():
     print(f"{Fore.CYAN}Starting trade monitoring...{Style.RESET_ALL}")
     print(f"{Fore.YELLOW}Press Ctrl+C to stop (browser will stay open){Style.RESET_ALL}\n")
 
-    # Start all background threads
-    own_hideout_thread = threading.Thread(target=own_hideout_monitor_thread, args=(bot_state,), daemon=True)
-    own_hideout_thread.start()
-
-    loading_detection = threading.Thread(target=loading_screen_thread, args=(bot_state,), daemon=True)
-    loading_detection.start()
-
-    seller_location_thread = threading.Thread(target=seller_hideout_thread, args=(bot_state,), daemon=True)
-    seller_location_thread.start()
-
-    browser_thread = threading.Thread(target=browser_monitor_thread, args=(bot_state, driver, config), daemon=True)
-    browser_thread.start()
-
-    trade_thread = threading.Thread(target=trade_processor_thread, args=(bot_state, templates, config), daemon=True)
-    trade_thread.start()
-
-    try:
-        # Main loop - keep program running
-        while True:
-            time.sleep(1)
-
-    except KeyboardInterrupt:
-        print(f"\n{Fore.YELLOW}Stopping all threads...{Style.RESET_ALL}")
-        bot_state.stop_threads = True
-        time.sleep(2)  # Let threads finish
-        print(f"{Fore.GREEN}✓ All threads stopped (browser left open){Style.RESET_ALL}")
+    # Initialize and start bot (blocks until interrupted)
+    bot = Bot(config, driver, templates)
+    bot.start()
 
 
 if __name__ == "__main__":
