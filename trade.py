@@ -11,6 +11,7 @@ import random
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 # Third-party imports
@@ -623,39 +624,49 @@ def scan_and_click_belts(templates, config):
 
         detected_belts = []
 
-        # Scan all possible belt positions in the grid
-        for row in range(12):
-            for col in range(positions_per_row):
-                belt_x = col * slot_size
-                belt_y = row * slot_size
+        # Helper function for concurrent template matching
+        def check_position(row, col):
+            belt_x = col * slot_size
+            belt_y = row * slot_size
 
-                # Extract region for this position
-                region = screenshot_cv[belt_y:belt_y + belt_height, belt_x:belt_x + belt_width]
+            # Extract region for this position
+            region = screenshot_cv[belt_y:belt_y + belt_height, belt_x:belt_x + belt_width]
 
-                # Skip if region is too small (edge case)
-                if region.shape[0] < 65 or region.shape[1] < 135:
-                    continue
+            # Skip if region is too small (edge case)
+            if region.shape[0] < 65 or region.shape[1] < 135:
+                return None
 
-                # Pad region if needed (for boundary cases)
-                if region.shape[0] < belt_height or region.shape[1] < belt_width:
-                    padded = cv2.copyMakeBorder(region,
-                                                0, belt_height - region.shape[0],
-                                                0, belt_width - region.shape[1],
-                                                cv2.BORDER_CONSTANT, value=[0, 0, 0])
-                    region = padded
+            # Pad region if needed (for boundary cases)
+            if region.shape[0] < belt_height or region.shape[1] < belt_width:
+                padded = cv2.copyMakeBorder(region,
+                                            0, belt_height - region.shape[0],
+                                            0, belt_width - region.shape[1],
+                                            cv2.BORDER_CONSTANT, value=[0, 0, 0])
+                region = padded
 
-                # Template match this specific region
-                result = cv2.matchTemplate(region, template, cv2.TM_CCOEFF_NORMED)
-                _, max_val, _, _ = cv2.minMaxLoc(result)
+            # Template match this specific region
+            result = cv2.matchTemplate(region, template, cv2.TM_CCOEFF_NORMED)
+            _, max_val, _, _ = cv2.minMaxLoc(result)
 
-                if max_val >= belt_threshold:
-                    detected_belts.append({
-                        'x': belt_x,
-                        'y': belt_y,
-                        'row': row,
-                        'col': col,
-                        'score': max_val
-                    })
+            if max_val >= belt_threshold:
+                return {
+                    'x': belt_x,
+                    'y': belt_y,
+                    'row': row,
+                    'col': col,
+                    'score': max_val
+                }
+            return None
+
+        # Generate all positions to check
+        positions = [(row, col) for row in range(12) for col in range(positions_per_row)]
+
+        # Process positions concurrently (ThreadPoolExecutor for I/O-bound cv2 operations)
+        with ThreadPoolExecutor(max_workers=12) as executor:
+            results = executor.map(lambda pos: check_position(pos[0], pos[1]), positions)
+
+        # Collect non-None results
+        detected_belts = [belt for belt in results if belt is not None]
 
         if len(detected_belts) == 0:
             print(f"{Fore.YELLOW}⚠ No belts found in merchant inventory{Style.RESET_ALL}")
